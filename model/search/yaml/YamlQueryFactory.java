@@ -102,6 +102,7 @@ public class YamlQueryFactory {
                     return new PaginationFilter(FilterParam.builder()
                             .args(param.getArgs())
                             .defaultSortField(filterType.getDefaultSortField())
+                            .secondSortField(filterType.getSecondSortField())
                             .ignoreIfEmpty(filterType.getIgnoreIfEmpty())
                             .rangeFilterFields(filterType.getRangeFilterFields())
                             .alternativeSortField(filterType.getAlternativeSortField())
