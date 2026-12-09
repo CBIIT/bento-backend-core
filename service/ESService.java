@@ -95,7 +95,15 @@ public class ESService {
         try {
             if (!ordinaryRequests.isEmpty()) {
                 MultiSearchRequest multiRequests = new MultiSearchRequest();
-                ordinaryRequests.forEach(r -> multiRequests.add(r.getRequest()));
+                ordinaryRequests.forEach(r -> {
+                    SearchRequest search = r.getRequest();
+                    SearchSourceBuilder source = search.source();
+                    if (source != null && source.size() == 0 && source.from() > 0) {
+                        // Zero-hit searches still validate from + size; their offset can be ignored.
+                        search = new SearchRequest(search).source(source.shallowCopy().from(0));
+                    }
+                    multiRequests.add(search);
+                });
                 MultiSearchResponse response = restHighLevelClient.msearch(multiRequests, RequestOptions.DEFAULT);
                 result.putAll(getMultiResponse(response.getResponses(), ordinaryRequests));
             }

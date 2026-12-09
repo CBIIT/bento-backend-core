@@ -76,6 +76,13 @@ A scroll belongs to one search execution inside one API request. Its ID is not r
 
 ## 3. Limits and API contract
 
+| API argument | Meaning | OpenSearch equivalent for ordinary searches |
+| --- | --- | --- |
+| `offset` | How many matching records to skip | `from` |
+| `first` | How many records to return | `size` |
+
+For scroll requests, the backend starts at `from: 0`, retrieves batches of 10,000, and applies the requested `offset` and `first` while collecting results.
+
 **Provisional limit:** The 200,000-record maximum is pending capacity validation. See the validation note in [section 7](#7-verification).
 
 | Setting or input | Behavior in the updated path |
@@ -83,7 +90,7 @@ A scroll belongs to one search execution inside one API request. Its ID is not r
 | `Const.ES_UNITS.MAX_SIZE` | Remains 10,000; used as the ordinary-search threshold and scroll batch size. |
 | `Const.ES_UNITS.MAX_PAGE_SIZE` | 200,000; provisional maximum requested `first` per search, pending capacity validation. |
 | `SCROLL_KEEP_ALIVE` | `1m`; supplied when starting and continuing a scroll. |
-| `first: 0` | Accepted by the parser; uses the ordinary path with no document hits requested. |
+| `first: 0` | Uses ordinary `msearch` with positive offsets reset to `from: 0` on a copy, avoiding result-window errors. Filters and aggregations are preserved; the original request is unchanged. No document hits are requested. |
 | `first > 200000` | Rejected; the request is not reduced to 200,000. |
 | Negative `first` or `offset` | Rejected by `FilterParam`. |
 | Fewer matches than the requested size | Return available hits; a short final page is valid. |
