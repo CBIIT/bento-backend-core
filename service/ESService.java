@@ -2,6 +2,7 @@ package gov.nih.nci.bento.service;
 
 import com.google.gson.*;
 import gov.nih.nci.bento.model.ConfigurationDAO;
+import gov.nih.nci.bento.constants.Const;
 import gov.nih.nci.bento.model.search.MultipleRequests;
 import gov.nih.nci.bento.service.connector.AWSClient;
 import gov.nih.nci.bento.service.connector.AbstractClient;
@@ -11,8 +12,12 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.jetbrains.annotations.NotNull;
 import org.opensearch.OpenSearchException;
-import org.opensearch.action.search.MultiSearchRequest;
-import org.opensearch.action.search.MultiSearchResponse;
+import org.opensearch.action.search.*;
+import org.opensearch.search.SearchHit;
+import org.opensearch.search.SearchHits;
+import org.opensearch.search.builder.SearchSourceBuilder;
+import org.opensearch.search.profile.SearchProfileShardResults;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.opensearch.client.*;
 import org.springframework.stereotype.Service;
 
@@ -25,13 +30,15 @@ public class ESService {
     public static final String SCROLL_ENDPOINT = "/_search/scroll";
     public static final String JSON_OBJECT = "jsonObject";
     public static final String AGGS = "aggs";
-    public static final int MAX_ES_SIZE = 10000;
+    public static final int MAX_ES_SIZE = Const.ES_UNITS.MAX_SIZE;
+    private static final String SCROLL_KEEP_ALIVE = "1m";
 
     private static final Logger logger = LogManager.getLogger(RedisService.class);
     private RestClient client;
     private final RestHighLevelClient restHighLevelClient;
     private final Gson gson;
 
+    @Autowired
     public ESService(ConfigurationDAO config){
         this.gson = new GsonBuilder().serializeNulls().create();
         logger.info("Initializing Elasticsearch client");
@@ -39,6 +46,12 @@ public class ESService {
         AbstractClient abstractClient = config.isEsSignRequests() ? new AWSClient(config) : new DefaultClient(config);
         restHighLevelClient = abstractClient.getElasticClient();
         client = abstractClient.getLowLevelElasticClient();
+    }
+
+    ESService(RestHighLevelClient restHighLevelClient, RestClient client) {
+        this.gson = new GsonBuilder().serializeNulls().create();
+        this.restHighLevelClient = restHighLevelClient;
+        this.client = client;
     }
 
     @PreDestroy
@@ -57,29 +70,140 @@ public class ESService {
         return getJSonFromResponse(response);
     }
 
+    /**
+     * Executes searches within the result window through msearch and deeper pages through scrolls.
+     * The response-size cap applies to each search; deep searches run sequentially.
+     */
     public <T> Map<String, T> elasticMultiSend(@NotNull List<MultipleRequests> requests) throws IOException {
-        try {
-            MultiSearchRequest multiRequests = new MultiSearchRequest();
-            requests.forEach(r->multiRequests.add(r.getRequest()));
-
-            MultiSearchResponse response = restHighLevelClient.msearch(multiRequests, RequestOptions.DEFAULT);
-            return getMultiResponse(response.getResponses(), requests);
+        Map<String, T> result = new HashMap<>();
+        List<MultipleRequests> ordinaryRequests = new ArrayList<>();
+        List<MultipleRequests> deepRequests = new ArrayList<>();
+        for (MultipleRequests request : requests) {
+            SearchSourceBuilder source = request.getRequest().source();
+            int size = source == null || source.size() < 0 ? Const.ES_UNITS.DEFAULT_SIZE : source.size();
+            int offset = source == null ? 0 : Math.max(0, source.from());
+            if (size > Const.ES_UNITS.MAX_PAGE_SIZE) {
+                throw new IOException("Parameter 'first' must not exceed " + Const.ES_UNITS.MAX_PAGE_SIZE);
+            }
+            if (size > 0 && (long) offset + size > MAX_ES_SIZE) {
+                deepRequests.add(request);
+            } else {
+                ordinaryRequests.add(request);
+            }
         }
-        catch (IOException | OpenSearchException e) {
-            logger.error(e.toString());
-            throw new IOException(e.toString());
+
+        try {
+            if (!ordinaryRequests.isEmpty()) {
+                MultiSearchRequest multiRequests = new MultiSearchRequest();
+                ordinaryRequests.forEach(r -> {
+                    SearchRequest search = r.getRequest();
+                    SearchSourceBuilder source = search.source();
+                    if (source != null && source.size() == 0 && source.from() > 0) {
+                        // Zero-hit searches still validate from + size; their offset can be ignored.
+                        search = new SearchRequest(search).source(source.shallowCopy().from(0));
+                    }
+                    multiRequests.add(search);
+                });
+                MultiSearchResponse response = restHighLevelClient.msearch(multiRequests, RequestOptions.DEFAULT);
+                result.putAll(getMultiResponse(response.getResponses(), ordinaryRequests));
+            }
+            for (MultipleRequests request : deepRequests) {
+                SearchResponse page = searchPageWithScroll(request.getRequest());
+                result.put(request.getName(), (T) request.getTypeMapper().get(page));
+            }
+            return result;
+        } catch (IOException | OpenSearchException e) {
+            logger.error("OpenSearch query failed", e);
+            throw new IOException("OpenSearch query failed: " + e.getMessage(), e);
         }
     }
 
-    private <T> Map<String, T> getMultiResponse(MultiSearchResponse.Item[] response, List<MultipleRequests> requests) {
+    /**
+     * Maps msearch items back to their requests by position.
+     * Rejects failed or incomplete items so partial results are not presented as complete.
+     */
+    private <T> Map<String, T> getMultiResponse(MultiSearchResponse.Item[] responses,
+                                               List<MultipleRequests> requests) throws IOException {
         Map<String, T> result = new HashMap<>();
-        final int[] index = {0};
-        List.of(response).forEach(item->{
-            MultipleRequests req = requests.get(index[0]);
-            result.put(req.getName(), (T) req.getTypeMapper().get(item.getResponse()));
-            index[0] += 1;
-        });
+        for (int i = 0; i < responses.length; i++) {
+            MultipleRequests request = requests.get(i);
+            MultiSearchResponse.Item item = responses[i];
+            if (item.isFailure()) {
+                throw new IOException("OpenSearch query '" + request.getName() + "' failed: "
+                        + item.getFailureMessage(), item.getFailure());
+            }
+            requireCompleteResponse(item.getResponse());
+            result.put(request.getName(), (T) request.getTypeMapper().get(item.getResponse()));
+        }
         return result;
+    }
+
+    /**
+     * Retrieves the requested slice using scroll batches.
+     * Each call starts from the beginning; scrolls are not reused across API requests.
+     * The output list retains the requested hits, while response buffers use additional memory.
+     */
+    private SearchResponse searchPageWithScroll(SearchRequest original) throws IOException {
+        SearchSourceBuilder source = original.source();
+        int offset = Math.max(0, source.from());
+        int size = source.size() < 0 ? Const.ES_UNITS.DEFAULT_SIZE : source.size();
+        SearchRequest request = new SearchRequest(original)
+                .source(source.shallowCopy().from(0).size(MAX_ES_SIZE).trackTotalHits(true))
+                .scroll(SCROLL_KEEP_ALIVE)
+                .allowPartialSearchResults(false);
+        List<SearchHit> page = new ArrayList<>();
+        String scrollId = null;
+        long visited = 0;
+        long took = 0;
+        try {
+            SearchResponse response = restHighLevelClient.search(request, RequestOptions.DEFAULT);
+            SearchResponse firstResponse = response;
+            while (true) {
+                if (response.getScrollId() != null) scrollId = response.getScrollId();
+                requireCompleteResponse(response);
+                took += response.getTook().getMillis();
+                SearchHit[] hits = response.getHits().getHits();
+                if (hits.length == 0) break;
+                for (SearchHit hit : hits) {
+                    if (visited++ >= offset) page.add(hit);
+                    if (page.size() == size) break;
+                }
+                if (page.size() == size) break;
+                if (scrollId == null) throw new IOException("OpenSearch did not return a scroll ID");
+                SearchScrollRequest next = new SearchScrollRequest(scrollId).scroll(SCROLL_KEEP_ALIVE);
+                response = restHighLevelClient.scroll(next, RequestOptions.DEFAULT);
+            }
+            SearchHits hits = new SearchHits(page.toArray(new SearchHit[0]),
+                    firstResponse.getHits().getTotalHits(), firstResponse.getHits().getMaxScore());
+            SearchResponseSections sections = new SearchResponseSections(hits,
+                    firstResponse.getAggregations(), firstResponse.getSuggest(), false, false,
+                    new SearchProfileShardResults(firstResponse.getProfileResults()),
+                    firstResponse.getNumReducePhases());
+            return new SearchResponse(sections, null, firstResponse.getTotalShards(),
+                    firstResponse.getSuccessfulShards(), firstResponse.getSkippedShards(), took,
+                    firstResponse.getShardFailures(), firstResponse.getClusters());
+        } finally {
+            if (scrollId != null) {
+                ClearScrollRequest clear = new ClearScrollRequest();
+                clear.addScrollId(scrollId);
+                try {
+                    restHighLevelClient.clearScroll(clear, RequestOptions.DEFAULT);
+                } catch (IOException | OpenSearchException e) {
+                    logger.warn("Unable to clear OpenSearch scroll; it will expire", e);
+                }
+            }
+        }
+    }
+
+    /**
+     * Rejects missing, timed-out, shard-failed, or early-terminated responses.
+     * A short page is valid when the matching records have been exhausted.
+     */
+    private void requireCompleteResponse(SearchResponse response) throws IOException {
+        if (response == null || response.isTimedOut() || response.getFailedShards() > 0
+                || Boolean.TRUE.equals(response.isTerminatedEarly())) {
+            throw new IOException("OpenSearch returned an incomplete search response");
+        }
     }
 
     public JsonObject getJSonFromResponse(Response response) throws IOException {

@@ -77,12 +77,20 @@ public class FilterParam {
         }
 
         private int getPageOffSet() {
-            return args.containsKey(Const.ES_PARAMS.OFFSET) ?  (int) args.get(Const.ES_PARAMS.OFFSET) : -1;
+            if (!args.containsKey(Const.ES_PARAMS.OFFSET)) return -1;
+            int offset = (int) args.get(Const.ES_PARAMS.OFFSET);
+            if (offset < 0) throw new IllegalArgumentException("Parameter 'offset' must not be negative");
+            return offset;
         }
 
         private int getSize() {
             if (!args.containsKey(Const.ES_PARAMS.PAGE_SIZE)) return -1;
-            return Math.min((int) args.get(Const.ES_PARAMS.PAGE_SIZE), Const.ES_UNITS.MAX_SIZE);
+            int size = (int) args.get(Const.ES_PARAMS.PAGE_SIZE);
+            // Reject oversized requests so callers cannot mistake a capped result for a complete export.
+            if (size < 0 || size > Const.ES_UNITS.MAX_PAGE_SIZE) {
+                throw new IllegalArgumentException("Parameter 'first' must be between 0 and " + Const.ES_UNITS.MAX_PAGE_SIZE);
+            }
+            return size;
         }
 
         private String getOrderByText() {

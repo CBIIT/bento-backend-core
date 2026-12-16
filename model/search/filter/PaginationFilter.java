@@ -12,7 +12,7 @@ public class PaginationFilter extends AbstractFilter {
     @Override
     SearchSourceBuilder getFilter(FilterParam param, QueryFactory bentoParam) {
         FilterParam.Pagination page = param.getPagination();
-        return new SearchSourceBuilder()
+        SearchSourceBuilder source = new SearchSourceBuilder()
                 .query(
                         bentoParam.getQuery()
                 )
@@ -21,5 +21,11 @@ public class PaginationFilter extends AbstractFilter {
                         page.getOrderBy(),
                         page.getSortDirection())
                 .size(page.getPageSize());
+        // Use the configured tie-breaker to stabilize ordering when primary sort values repeat.
+        String tieBreaker = param.getSecondSortField();
+        if (tieBreaker != null && !tieBreaker.isBlank() && !tieBreaker.equals(page.getOrderBy())) {
+            source.sort(tieBreaker, page.getSortDirection());
+        }
+        return source;
     }
 }
